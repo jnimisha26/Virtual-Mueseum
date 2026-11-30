@@ -1,7 +1,7 @@
 import './style.css';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import * as SkeletonUtils  from 'three/addons/utils/SkeletonUtils.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import * as PF from 'pathfinding';
 import { loadMuseumGrid, GRID_SIZE } from './grid';
 import type { GalleryType } from './grid';
@@ -76,17 +76,18 @@ interface NPCData {
 
 let activeNPCs: NPCData[] = [];
 let cachedCharacterGLTF: { scene: THREE.Group; animations: THREE.AnimationClip[] } | null = null;
-const walkSpeed = 1.0;
+let cachedFemaleGLTF: { scene: THREE.Group; animations: THREE.AnimationClip[] } | null = null;
+const walkSpeed = 1.85;
 const clock = new THREE.Clock();
 
 const NPC_GREETING_LINES = [
-     "Hello! Beautiful day for art, isn't it?",
+    "Hello! Beautiful day for art, isn't it?",
     'Good to see you—take your time exploring the collection!',
     'Lovely brushwork in this wing, is it not?',
-    "Hey! How are you?",
+    'Hey! How are you?',
     'Hi there! Enjoying the museum?',
-    "Hello! Is this your first time here?",
-    "Hey! Nice to see you here.",
+    'Hello! Is this your first time here?',
+    'Hey! Nice to see you here.',
 ];
 let lastGreetingLineIdx = -1;
 
@@ -179,6 +180,31 @@ let smoothRightVel = 0;
 let smoothTurnVel = 0;
 let targetPitch = 0;
 
+const keys: Record<string, boolean> = {
+    w: false,
+    a: false,
+    s: false,
+    d: false,
+    arrowup: false,
+    arrowdown: false,
+    arrowleft: false,
+    arrowright: false,
+};
+
+function resetMovementState() {
+    smoothForwardVel = 0;
+    smoothRightVel = 0;
+    smoothTurnVel = 0;
+    keys.w = false;
+    keys.a = false;
+    keys.s = false;
+    keys.d = false;
+    keys.arrowup = false;
+    keys.arrowdown = false;
+    keys.arrowleft = false;
+    keys.arrowright = false;
+}
+
 const textureLoader = new THREE.TextureLoader();
 textureLoader.crossOrigin = 'anonymous';
 
@@ -186,21 +212,19 @@ function enterReception(skipWelcome = false) {
     appMode = 'reception';
     isTransitioningGallery = false;
     renderer.shadowMap.enabled = true;
-
-    smoothForwardVel = 0;
-    smoothRightVel = 0;
-    smoothTurnVel = 0;
+    resetMovementState();
 
     if (appContainer) appContainer.style.display = 'block';
     if (minimapCanvas) minimapCanvas.style.display = 'none';
     if (uiLayer) uiLayer.style.display = 'none';
 
+    const receptionChar = cachedFemaleGLTF || cachedCharacterGLTF;
     if (!receptionHandle) {
         receptionHandle = buildReceptionScene(
             scene,
             camera,
-            cachedCharacterGLTF ? cachedCharacterGLTF.scene : null,
-            cachedCharacterGLTF ? cachedCharacterGLTF.animations : [],
+            receptionChar ? receptionChar.scene : null,
+            receptionChar ? receptionChar.animations : [],
             loadedArtObjects.map((a) => ({ gallery_id: a.gallery_id, image_url: a.image_url })),
             skipWelcome
         );
@@ -218,7 +242,7 @@ function enterReception(skipWelcome = false) {
     });
 }
 
-// Preload character model and artwork database completely before showing Welcome screen
+// Preload male & female character models and artwork database completely before showing Welcome screen
 const characterPromise = new Promise<void>((resolve) => {
     const loader = new GLTFLoader();
     loader.load(
@@ -230,6 +254,22 @@ const characterPromise = new Promise<void>((resolve) => {
         undefined,
         (err) => {
             console.error('Failed to load character_clean.glb:', err);
+            resolve();
+        }
+    );
+});
+
+const femaleCharacterPromise = new Promise<void>((resolve) => {
+    const loader = new GLTFLoader();
+    loader.load(
+        '/models/female.glb',
+        (gltf) => {
+            cachedFemaleGLTF = { scene: gltf.scene, animations: gltf.animations };
+            resolve();
+        },
+        undefined,
+        (err) => {
+            console.error('Failed to load female.glb:', err);
             resolve();
         }
     );
@@ -318,7 +358,7 @@ const artworksPromise = fetch('/artworks.json')
         console.error('Failed to load artworks.json:', err);
     });
 
-Promise.all([characterPromise, artworksPromise]).then(() => {
+Promise.all([characterPromise, femaleCharacterPromise, artworksPromise]).then(() => {
     enterReception(false);
 });
 
@@ -360,9 +400,7 @@ function initMuseum(layoutType: GalleryType) {
                 renderer.shadowMap.enabled = false;
 
                 appMode = 'museum';
-                smoothForwardVel = 0;
-                smoothRightVel = 0;
-                smoothTurnVel = 0;
+                resetMovementState();
 
                 if (appContainer) appContainer.style.display = 'block';
                 if (minimapCanvas) minimapCanvas.style.display = 'block';
@@ -994,17 +1032,38 @@ function buildMuseumLayout(layoutType: GalleryType) {
     lastLightUpdatePos.set(Infinity, Infinity, Infinity);
     updateNearbyLights();
 
-    // Spawn NPC on a walkable floor tile away from entrance
+    // Spawn female.glb and male NPCs at opposite ends of the gallery
     const farCells = floorCells.filter(
         (c) => Math.hypot(c.x - entrance.x, c.y - entrance.y) > 2.5
     );
     const spawnPool = farCells.length > 0 ? farCells : floorCells;
-    const spawnLoc = spawnPool[Math.floor(Math.random() * spawnPool.length)] || entrance;
-    spawnNPC(spawnLoc.x, spawnLoc.y);
+
+    if (spawnPool.length > 0) {
+        const femaleLoc = spawnPool.reduce((farthest, cell) => {
+            const d1 = Math.hypot(cell.x - entrance.x, cell.y - entrance.y);
+            const d2 = Math.hypot(farthest.x - entrance.x, farthest.y - entrance.y);
+            return d1 > d2 ? cell : farthest;
+        }, spawnPool[0]);
+
+        const startOffsetFemale = Math.floor(allArtPositions.length / 2);
+        spawnNPC(femaleLoc.x, femaleLoc.y, 'female', startOffsetFemale);
+
+        const malePool = spawnPool.filter(
+            (c) => Math.hypot(c.x - femaleLoc.x, c.y - femaleLoc.y) > 4.0
+        );
+        const maleSource = malePool.length > 0 ? malePool : spawnPool;
+        const maleLoc = maleSource[Math.floor(Math.random() * maleSource.length)];
+        spawnNPC(maleLoc.x, maleLoc.y, 'male', -1);
+    }
 }
 
-// 5. Load character_clean.glb with SkeletonUtils & AvatarController
-function spawnNPC(startX: number, startY: number) {
+// 5. Load character GLBs with SkeletonUtils & AvatarController
+function spawnNPC(
+    startX: number,
+    startY: number,
+    gender: 'male' | 'female' | 'random' = 'random',
+    initialArtIndex = -1
+) {
     const setupNPC = (gltfScene: THREE.Group, animations: THREE.AnimationClip[]) => {
         const npcGroup = SkeletonUtils.clone(gltfScene) as THREE.Group;
         npcGroup.scale.set(1.0, 1.0, 1.0);
@@ -1019,7 +1078,7 @@ function spawnNPC(startX: number, startY: number) {
             avatar,
             currentPath: [],
             pathIndex: 0,
-            currentArtIndex: -1,
+            currentArtIndex: initialArtIndex,
             targetArtSpot: null,
             pauseUntil: 0,
             greetingUntil: 0,
@@ -1032,23 +1091,31 @@ function spawnNPC(startX: number, startY: number) {
         assignNewPath(newNPC);
     };
 
-    if (cachedCharacterGLTF) {
-        setupNPC(cachedCharacterGLTF.scene, cachedCharacterGLTF.animations);
+    const chosenGender =
+        gender === 'random' ? (Math.random() < 0.5 ? 'female' : 'male') : gender;
+
+    const selectedGLTF =
+        chosenGender === 'female' && cachedFemaleGLTF
+            ? cachedFemaleGLTF
+            : cachedCharacterGLTF || cachedFemaleGLTF;
+
+    if (selectedGLTF) {
+        setupNPC(selectedGLTF.scene, selectedGLTF.animations);
         return;
     }
 
+    // Fallback if called before preload completes
+    const modelPath =
+        chosenGender === 'female' ? '/models/female.glb' : '/models/character_clean.glb';
     const loader = new GLTFLoader();
-    loader.load(
-        '/models/character_clean.glb',
-        (gltf) => {
+    loader.load(modelPath, (gltf) => {
+        if (chosenGender === 'female') {
+            cachedFemaleGLTF = { scene: gltf.scene, animations: gltf.animations };
+        } else {
             cachedCharacterGLTF = { scene: gltf.scene, animations: gltf.animations };
-            setupNPC(gltf.scene, gltf.animations);
-        },
-        undefined,
-        (err) => {
-            console.error('Failed to load character_clean.glb:', err);
         }
-    );
+        setupNPC(gltf.scene, gltf.animations);
+    });
 }
 
 function assignNewPath(npcData: NPCData, avoidPlayerTile = false) {
@@ -1078,6 +1145,23 @@ function assignNewPath(npcData: NPCData, avoidPlayerTile = false) {
             gridClone.setWalkableAt(playerGridX, playerGridZ, false);
         }
     }
+
+    // Mark other NPCs' tiles as occupied so A* routes around them
+    activeNPCs.forEach((other) => {
+        if (other === npcData) return;
+        const ox = Math.round(other.group.position.x);
+        const oz = Math.round(other.group.position.z);
+        if (
+            ox >= 0 &&
+            ox < GRID_SIZE &&
+            oz >= 0 &&
+            oz < GRID_SIZE &&
+            !(ox === startGridX && oz === startGridZ) &&
+            !(ox === nextSpot.standX && oz === nextSpot.standZ)
+        ) {
+            gridClone.setWalkableAt(ox, oz, false);
+        }
+    });
 
     const path = finder.findPath(
         startGridX,
@@ -1120,6 +1204,8 @@ function clearHoveredArt() {
 function openArtModal(artMesh: THREE.Object3D) {
     if (!artInfoPopup) return;
 
+    resetMovementState();
+
     const titleEl = document.getElementById('art-title');
     const artistEl = document.getElementById('art-artist');
     const descEl = document.getElementById('art-desc');
@@ -1154,17 +1240,6 @@ document.getElementById('btn-close-art')?.addEventListener('click', (e) => {
 });
 
 // 7. Controls: Keyboard & Mobile Touch Joystick
-const keys: Record<string, boolean> = {
-    w: false,
-    a: false,
-    s: false,
-    d: false,
-    arrowup: false,
-    arrowdown: false,
-    arrowleft: false,
-    arrowright: false,
-};
-
 window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
         if (isPopupOpen) {
@@ -1184,6 +1259,10 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
     const k = e.key.toLowerCase();
     if (k in keys) keys[k] = false;
+});
+
+window.addEventListener('blur', () => {
+    resetMovementState();
 });
 
 // Touch Controls State (Mobile & Tablet)
@@ -1215,8 +1294,8 @@ if (joystickZone && joystickKnob) {
         joystickKnob.style.transform = `translate(${dx}px, ${dy}px)`;
         const normX = dx / maxRadius;
         const normZ = -dy / maxRadius;
-        touchMoveX = Math.abs(normX) < 0.14 ? 0 : normX * Math.abs(normX);
-        touchMoveZ = Math.abs(normZ) < 0.14 ? 0 : normZ * Math.abs(normZ);
+        touchMoveX = Math.abs(normX) < 0.16 ? 0 : normX * Math.abs(normX);
+        touchMoveZ = Math.abs(normZ) < 0.16 ? 0 : normZ * Math.abs(normZ);
     };
 
     joystickZone.addEventListener('touchstart', (e) => {
@@ -1277,7 +1356,7 @@ if (touchLookZone) {
                 if (Math.hypot(dx, dy) > 4) {
                     touchMoved = true;
                 }
-                const touchSensitivity = 0.0042;
+                const touchSensitivity = 0.0032;
                 camera.rotation.y -= dx * touchSensitivity;
                 targetPitch = Math.max(
                     -maxPitch,
@@ -1433,11 +1512,11 @@ if (imgContainer) {
     imgContainer.addEventListener('pointercancel', stopDragging);
 }
 
-// Comfortable, Smooth Gallery Stroll Speeds & Damping
-const playerMoveSpeedPerSec = 3.4;
-const playerTurnSpeedPerSec = 1.55;
-const moveDamping = 9.0;
-const turnDamping = 11.0;
+// Responsive Gallery Movement & Turn Speeds
+const playerMoveSpeedPerSec = 4.2;
+const playerTurnSpeedPerSec = 2.1;
+const moveDamping = 18.0;
+const turnDamping = 20.0;
 
 const forwardVector = new THREE.Vector3();
 const rightVector = new THREE.Vector3();
@@ -1575,6 +1654,11 @@ const toPlayerVec = new THREE.Vector3();
 const npcTargetPos = new THREE.Vector3();
 const npcMoveDir = new THREE.Vector3();
 const npcNextPos = new THREE.Vector3();
+const npcLookMatrix = new THREE.Matrix4();
+const npcTargetQuat = new THREE.Quaternion();
+const npcUpVec = new THREE.Vector3(0, 1, 0);
+const npcLookFromVec = new THREE.Vector3();
+const npcLookOriginVec = new THREE.Vector3(0, 0, 0);
 
 let walkBobTimer = 0;
 const baseEyeHeight = 1.5;
@@ -1631,7 +1715,7 @@ function animate() {
         clearHoveredArt();
     }
 
-    // Smooth Damped Walk & Rotation + Gentle Head-Bob
+    // Responsive Walk & Rotation + Gentle Head-Bob
     const moveBlend = 1 - Math.exp(-moveDamping * delta);
     const turnBlend = 1 - Math.exp(-turnDamping * delta);
 
@@ -1670,7 +1754,7 @@ function animate() {
     const currentSpeedRatio = Math.hypot(smoothForwardVel, smoothRightVel);
     let isWalking = false;
 
-    if (currentSpeedRatio > 0.005) {
+    if (currentSpeedRatio > 0.003) {
         const moveForwardAmt = smoothForwardVel * playerMoveSpeedPerSec * delta;
         const moveRightAmt = smoothRightVel * playerMoveSpeedPerSec * delta;
 
@@ -1681,12 +1765,12 @@ function animate() {
     }
 
     if (isWalking) {
-        walkBobTimer += delta * 8.5 * Math.min(currentSpeedRatio, 1);
+        walkBobTimer += delta * 6.5 * Math.min(currentSpeedRatio, 1);
         camera.position.y =
-            baseEyeHeight + Math.sin(walkBobTimer) * 0.02 * Math.min(currentSpeedRatio, 1);
+            baseEyeHeight + Math.sin(walkBobTimer) * 0.011 * Math.min(currentSpeedRatio, 1);
     } else {
         walkBobTimer = 0;
-        camera.position.y += (baseEyeHeight - camera.position.y) * 0.14;
+        camera.position.y += (baseEyeHeight - camera.position.y) * 0.1;
     }
 
     updateNearbyLights();
@@ -1708,9 +1792,19 @@ function animate() {
 
         const isPlayerInFrontOrSide = npcForwardVec.dot(toPlayerVec) > -0.15;
 
+        const blockedFromPlayerByNPC = activeNPCs.some((other) => {
+            if (other === npc) return false;
+            const dToOther = Math.hypot(
+                other.group.position.x - npc.group.position.x,
+                other.group.position.z - npc.group.position.z
+            );
+            return dToOther < distToPlayer && dToOther < 1.2;
+        });
+
         const hasLineOfSight =
             distToPlayer < 1.8 &&
             isPlayerInFrontOrSide &&
+            !blockedFromPlayerByNPC &&
             hasGridLineOfSight(
                 npc.group.position.x,
                 npc.group.position.z,
@@ -1756,8 +1850,6 @@ function animate() {
                 npc.group.lookAt(npc.targetArtSpot.artX, 0, npc.targetArtSpot.artZ);
             }
         } else {
-            npc.blockedSince = 0;
-
             if (npc.currentPath.length > 0 && npc.pathIndex < npc.currentPath.length) {
                 const isLastWaypoint = npc.pathIndex === npc.currentPath.length - 1;
                 const rawTargetX =
@@ -1779,13 +1871,18 @@ function animate() {
                 const dist = npcMoveDir.length();
                 const step = walkSpeed * delta;
 
-                if (dist > step && dist > 0.06) {
+                if (dist > 0.12) {
+                    if (npc.avatar && !npc.avatar.isMovingState()) {
+                        npc.avatar.play('walking');
+                    }
+
+                    const clampedStep = Math.min(step, dist);
                     npcMoveDir.normalize();
 
                     npcNextPos.set(
-                        currentPos.x + npcMoveDir.x * step,
+                        currentPos.x + npcMoveDir.x * clampedStep,
                         0,
-                        currentPos.z + npcMoveDir.z * step
+                        currentPos.z + npcMoveDir.z * clampedStep
                     );
                     enforceWallClearance(npcNextPos);
 
@@ -1794,7 +1891,7 @@ function animate() {
                         npcNextPos.z - currentPos.z
                     );
 
-                    if (actualMoved < step * 0.15) {
+                    if (actualMoved < clampedStep * 0.15) {
                         npc.pathIndex++;
                         return;
                     }
@@ -1816,13 +1913,53 @@ function animate() {
                         return;
                     }
 
-                    if (npc.avatar && npc.avatar.currentClip !== 'walking') {
-                        npc.avatar.play('walking');
+                    const blockedByOtherNPC = activeNPCs.some((other) => {
+                        if (other === npc) return false;
+                        const dCurr = Math.hypot(
+                            currentPos.x - other.group.position.x,
+                            currentPos.z - other.group.position.z
+                        );
+                        const dNext = Math.hypot(
+                            npcNextPos.x - other.group.position.x,
+                            npcNextPos.z - other.group.position.z
+                        );
+                        return dNext < 0.7 && dNext < dCurr;
+                    });
+
+                    if (blockedByOtherNPC) {
+                        if (npc.avatar && npc.avatar.isMovingState()) {
+                            npc.avatar.play('standing_idle');
+                        }
+                        if (npc.blockedSince === 0) {
+                            npc.blockedSince = now;
+                        } else if (now - npc.blockedSince > 1200) {
+                            npc.blockedSince = 0;
+                            assignNewPath(npc, true);
+                        }
+                        return;
                     }
 
+                    npc.blockedSince = 0;
+
+                    // Compute actual travel vector so the NPC smoothly faces the direction it moved
+                    const movedX = npcNextPos.x - currentPos.x;
+                    const movedZ = npcNextPos.z - currentPos.z;
                     currentPos.copy(npcNextPos);
-                    npc.group.lookAt(npcTargetPos.x, 0, npcTargetPos.z);
                     currentPos.y = 0;
+
+                    if (Math.hypot(movedX, movedZ) > 0.001) {
+                        npcLookFromVec.set(movedX, 0, movedZ);
+                        npcLookMatrix.lookAt(npcLookFromVec, npcLookOriginVec, npcUpVec);
+                        npcTargetQuat.setFromRotationMatrix(npcLookMatrix);
+                        npc.group.quaternion.slerp(npcTargetQuat, Math.min(1, delta * 10));
+                    }
+
+                    // Advance waypoint immediately if we reached or passed it
+                    const remX = npcTargetPos.x - currentPos.x;
+                    const remZ = npcTargetPos.z - currentPos.z;
+                    if (remX * movedX + remZ * movedZ <= 0 || Math.hypot(remX, remZ) <= 0.12) {
+                        npc.pathIndex++;
+                    }
                 } else {
                     currentPos.copy(npcTargetPos);
                     npc.pathIndex++;

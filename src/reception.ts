@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import * as SkeletonUtils  from 'three/addons/utils/SkeletonUtils.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { AvatarController } from './AvatarController';
 
 export interface ReceptionHandle {
@@ -304,6 +304,7 @@ export function buildReceptionScene(
         if (characterAnimations && characterAnimations.length > 0) {
             curatorAvatar = new AvatarController(curator, characterAnimations);
             curatorAvatar.play('standing_idle');
+            curatorAvatar.update(0.016);
         }
     }
 
@@ -328,7 +329,6 @@ export function buildReceptionScene(
     const updateCarouselClasses = () => {
         const total = cards.length;
         const leftIdx = (activeCardIndex - 1 + total) % total;
-        // const rightIdx = (activeCardIndex + 1) % total;
 
         cards.forEach((card, idx) => {
             card.classList.remove('is-center', 'is-left', 'is-right');
@@ -467,7 +467,7 @@ export function buildReceptionScene(
             .catch(() => {});
     }
 
-    // Slower Doorway Opening + Camera Glide Animation
+    // Gentle, Eye-Friendly Doorway Opening + Camera Glide Animation
     let doorProgress = 0;
     let doorCallback: (() => void) | null = null;
     const startCamPos = new THREE.Vector3();
@@ -489,19 +489,19 @@ export function buildReceptionScene(
 
         if (!doorTransitionActive) {
             idleGreetTimer += delta;
-            if (idleGreetTimer > 12) {
+            if (idleGreetTimer > 14) {
                 idleGreetTimer = 0;
                 curatorAvatar?.play('bow', 'standing_idle');
             }
             return;
         }
 
-        // Slower, smoother glide speed toward the doors
-        doorProgress = Math.min(doorProgress + delta * 0.45, 1);
+        // Calm, gradual acceleration and deceleration toward the doors
+        doorProgress = Math.min(doorProgress + delta * 0.28, 1);
         const ease =
             doorProgress < 0.5
-                ? 2 * doorProgress * doorProgress
-                : 1 - Math.pow(-2 * doorProgress + 2, 2) / 2;
+                ? 4 * doorProgress * doorProgress * doorProgress
+                : 1 - Math.pow(-2 * doorProgress + 2, 3) / 2;
 
         // Swing double doors inward
         const doorAngle = ease * (Math.PI * 0.48);
