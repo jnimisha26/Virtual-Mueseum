@@ -231,6 +231,8 @@ function enterReception(skipWelcome = false) {
     }
 
     // Compile reception shaders & render one frame behind the loader before revealing Welcome
+    scene.updateMatrixWorld(true);
+    renderer.compile(scene, camera);
     renderer.render(scene, camera);
 
     requestAnimationFrame(() => {
@@ -308,7 +310,7 @@ const artworksPromise = fetch('/artworks.json')
 
                             const groupCreator = () => {
                                 const group = new THREE.Group();
-                                const frameGeo = new THREE.PlaneGeometry(w + 0.12, h + 0.12);
+                                const frameGeo = new THREE.PlaneGeometry(w + 0.14, h + 0.14);
                                 const frameMat = new THREE.MeshStandardMaterial({
                                     color: 0x3b2a25,
                                     emissive: 0x000000,
@@ -408,7 +410,17 @@ function initMuseum(layoutType: GalleryType) {
 
                 buildMuseumLayout(layoutType);
 
-                // Warm up gallery frame before hiding loader
+                // Pre-compile all spotlight & overhead light shaders behind the loader
+                // so Desktop Safari never stalls when turning into new corridors
+                for (let i = 0; i < galleryLights.length; i++) {
+                    galleryLights[i].visible = true;
+                }
+                scene.updateMatrixWorld(true);
+                renderer.compile(scene, camera);
+
+                // Re-apply proximity light culling and render initial warm-up frame
+                lastLightUpdatePos.set(Infinity, Infinity, Infinity);
+                updateNearbyLights();
                 renderer.render(scene, camera);
 
                 setTimeout(() => {
@@ -833,7 +845,7 @@ function buildMuseumLayout(layoutType: GalleryType) {
                         currentArtIndex++;
                     } else {
                         framedGroup = new THREE.Group();
-                        const frameGeo = new THREE.PlaneGeometry(1.0, 1.0);
+                        const frameGeo = new THREE.PlaneGeometry(1.04, 1.04);
                         const frameMat = new THREE.MeshStandardMaterial({
                             color: 0x3b2a25,
                             emissive: 0x000000,
@@ -1029,9 +1041,6 @@ function buildMuseumLayout(layoutType: GalleryType) {
     camera.lookAt(entrance.x, 1.5, entrance.y - 1);
     targetPitch = camera.rotation.x;
 
-    lastLightUpdatePos.set(Infinity, Infinity, Infinity);
-    updateNearbyLights();
-
     // Spawn female.glb and male NPCs at opposite ends of the gallery
     const farCells = floorCells.filter(
         (c) => Math.hypot(c.x - entrance.x, c.y - entrance.y) > 2.5
@@ -1186,7 +1195,48 @@ function displayGreeting(message: string) {
     }
 }
 
-// 6. Hover Highlight, Artwork Inspection Modal & Zoom/Pan
+// 6. Extended Artwork Interaction, Proximity Highlight & Inspection Modal
+const ART_PROXIMITY_RANGE = 4.5;
+const ART_TAP_RANGE = 5.0;
+
+const artWorldPos = new THREE.Vector3();
+const artWorldNormal = new THREE.Vector3();
+const camLookDir = new THREE.Vector3();
+const toArtDir = new THREE.Vector3();
+
+function findNearestArtInRange(maxDist: number, minAimDot = 0.92): THREE.Mesh | null {
+    camera.getWorldDirection(camLookDir);
+    let bestMesh: THREE.Mesh | null = null;
+    let bestScore = Infinity;
+
+    for (let i = 0; i < interactableArt.length; i++) {
+        const mesh = interactableArt[i];
+        mesh.getWorldPosition(artWorldPos);
+        const dist = camera.position.distanceTo(artWorldPos);
+        if (dist > maxDist) continue;
+
+        toArtDir.subVectors(artWorldPos, camera.position).normalize();
+        const aimDot = camLookDir.dot(toArtDir);
+        if (aimDot < minAimDot) continue;
+
+        // Ensure player is in front of the painting's front face
+        mesh.getWorldDirection(artWorldNormal);
+        if (artWorldNormal.dot(toArtDir) > 0.15) continue;
+
+        if (!hasGridLineOfSight(camera.position.x, camera.position.z, artWorldPos.x, artWorldPos.z)) {
+            continue;
+        }
+
+        const score = dist * (1.5 - aimDot);
+        if (score < bestScore) {
+            bestScore = score;
+            bestMesh = mesh;
+        }
+    }
+
+    return bestMesh;
+}
+
 function clearHoveredArt() {
     if (hoveredArtMesh) {
         const frameMesh = hoveredArtMesh.userData.frameMesh as THREE.Mesh | undefined;
@@ -1265,6 +1315,27 @@ window.addEventListener('blur', () => {
     resetMovementState();
 });
 
+// Prevent iOS Safari pinch-zoom and rapid double-tap edge zoom
+document.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
+document.addEventListener('gesturechange', (e) => e.preventDefault(), { passive: false });
+
+let lastTouchEndTime = 0;
+document.addEventListener(
+    'touchend',
+    (e) => {
+        const target = e.target as HTMLElement;
+        // Allow normal scrolling/zoom inside the open artwork modal
+        if (target.closest('#art-info')) return;
+
+        const now = Date.now();
+        if (now - lastTouchEndTime <= 300) {
+            e.preventDefault();
+        }
+        lastTouchEndTime = now;
+    },
+    { passive: false }
+);
+
 // Touch Controls State (Mobile & Tablet)
 const maxPitch = Math.PI / 2.4;
 let touchMoveX = 0;
@@ -1292,28 +1363,52 @@ if (joystickZone && joystickKnob) {
         }
 
         joystickKnob.style.transform = `translate(${dx}px, ${dy}px)`;
-        const normX = dx / maxRadius;
-        const normZ = -dy / maxRadius;
-        touchMoveX = Math.abs(normX) < 0.16 ? 0 : normX * Math.abs(normX);
-        touchMoveZ = Math.abs(normZ) < 0.16 ? 0 : normZ * Math.abs(normZ);
+
+        // Radial deadzone + smooth progressive response curve
+        const deadzone = 0.14;
+        const rawNorm = Math.min(dist / maxRadius, 1);
+
+        if (rawNorm < deadzone) {
+            touchMoveX = 0;
+            touchMoveZ = 0;
+            return;
+        }
+
+        const scaledMag = (rawNorm - deadzone) / (1 - deadzone);
+        const curvedMag = 0.45 * scaledMag + 0.55 * Math.pow(scaledMag, 3);
+        const dirX = dx / (dist || 1);
+        const dirZ = -dy / (dist || 1);
+
+        touchMoveX = dirX * curvedMag;
+        touchMoveZ = dirZ * curvedMag;
     };
 
-    joystickZone.addEventListener('touchstart', (e) => {
-        e.preventDefault();
-        const t = e.changedTouches[0];
-        joyTouchId = t.identifier;
-        updateJoystick(t.clientX, t.clientY);
-    });
+    joystickZone.addEventListener(
+        'touchstart',
+        (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const t = e.changedTouches[0];
+            joyTouchId = t.identifier;
+            updateJoystick(t.clientX, t.clientY);
+        },
+        { passive: false }
+    );
 
-    joystickZone.addEventListener('touchmove', (e) => {
-        e.preventDefault();
-        for (let i = 0; i < e.changedTouches.length; i++) {
-            const t = e.changedTouches[i];
-            if (t.identifier === joyTouchId) {
-                updateJoystick(t.clientX, t.clientY);
+    joystickZone.addEventListener(
+        'touchmove',
+        (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                const t = e.changedTouches[i];
+                if (t.identifier === joyTouchId) {
+                    updateJoystick(t.clientX, t.clientY);
+                }
             }
-        }
-    });
+        },
+        { passive: false }
+    );
 
     const resetJoystick = (e: TouchEvent) => {
         for (let i = 0; i < e.changedTouches.length; i++) {
@@ -1330,50 +1425,94 @@ if (joystickZone && joystickKnob) {
     joystickZone.addEventListener('touchcancel', resetJoystick);
 }
 
+const interactionRaycaster = new THREE.Raycaster();
+const screenCenter = new THREE.Vector2(0, 0);
+
+function tryInspectAtScreenPoint(clientX: number, clientY: number): boolean {
+    // 1. Direct tap/click raycast at screen point (extended 5.0-unit range)
+    const pointerNdc = new THREE.Vector2(
+        (clientX / window.innerWidth) * 2 - 1,
+        -(clientY / window.innerHeight) * 2 + 1
+    );
+    interactionRaycaster.setFromCamera(pointerNdc, camera);
+    let intersects = interactionRaycaster.intersectObjects(interactableArt);
+    if (intersects.length > 0 && intersects[0].distance <= ART_TAP_RANGE) {
+        openArtModal(intersects[0].object);
+        return true;
+    }
+
+    // 2. Center reticle raycast
+    interactionRaycaster.setFromCamera(screenCenter, camera);
+    intersects = interactionRaycaster.intersectObjects(interactableArt);
+    if (intersects.length > 0 && intersects[0].distance <= ART_TAP_RANGE) {
+        openArtModal(intersects[0].object);
+        return true;
+    }
+
+    // 3. Forgiving proximity fallback for smaller paintings in view
+    const nearbyArt = hoveredArtMesh || findNearestArtInRange(ART_PROXIMITY_RANGE, 0.9);
+    if (nearbyArt) {
+        openArtModal(nearbyArt);
+        return true;
+    }
+
+    return false;
+}
+
 if (touchLookZone) {
     let lookTouchId: number | null = null;
     let lastTouchX = 0;
     let lastTouchY = 0;
     let touchMoved = false;
 
-    touchLookZone.addEventListener('touchstart', (e) => {
-        if (isPopupOpen) return;
-        const t = e.changedTouches[0];
-        lookTouchId = t.identifier;
-        lastTouchX = t.clientX;
-        lastTouchY = t.clientY;
-        touchMoved = false;
-    });
+    touchLookZone.addEventListener(
+        'touchstart',
+        (e) => {
+            if (isPopupOpen) return;
+            e.preventDefault();
+            const t = e.changedTouches[0];
+            lookTouchId = t.identifier;
+            lastTouchX = t.clientX;
+            lastTouchY = t.clientY;
+            touchMoved = false;
+        },
+        { passive: false }
+    );
 
-    touchLookZone.addEventListener('touchmove', (e) => {
-        if (isPopupOpen) return;
-        e.preventDefault();
-        for (let i = 0; i < e.changedTouches.length; i++) {
-            const t = e.changedTouches[i];
-            if (t.identifier === lookTouchId) {
-                const dx = t.clientX - lastTouchX;
-                const dy = t.clientY - lastTouchY;
-                if (Math.hypot(dx, dy) > 4) {
-                    touchMoved = true;
+    touchLookZone.addEventListener(
+        'touchmove',
+        (e) => {
+            if (isPopupOpen) return;
+            e.preventDefault();
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                const t = e.changedTouches[i];
+                if (t.identifier === lookTouchId) {
+                    const dx = t.clientX - lastTouchX;
+                    const dy = t.clientY - lastTouchY;
+                    if (Math.hypot(dx, dy) > 6) {
+                        touchMoved = true;
+                    }
+                    const touchSensitivity = 0.0032;
+                    camera.rotation.y -= dx * touchSensitivity;
+                    targetPitch = Math.max(
+                        -maxPitch,
+                        Math.min(maxPitch, targetPitch - dy * touchSensitivity)
+                    );
+                    lastTouchX = t.clientX;
+                    lastTouchY = t.clientY;
                 }
-                const touchSensitivity = 0.0032;
-                camera.rotation.y -= dx * touchSensitivity;
-                targetPitch = Math.max(
-                    -maxPitch,
-                    Math.min(maxPitch, targetPitch - dy * touchSensitivity)
-                );
-                lastTouchX = t.clientX;
-                lastTouchY = t.clientY;
             }
-        }
-    });
+        },
+        { passive: false }
+    );
 
     touchLookZone.addEventListener('touchend', (e) => {
         for (let i = 0; i < e.changedTouches.length; i++) {
-            if (e.changedTouches[i].identifier === lookTouchId) {
+            const t = e.changedTouches[i];
+            if (t.identifier === lookTouchId) {
                 lookTouchId = null;
-                if (!touchMoved && hoveredArtMesh) {
-                    openArtModal(hoveredArtMesh);
+                if (!touchMoved) {
+                    tryInspectAtScreenPoint(t.clientX, t.clientY);
                 }
             }
         }
@@ -1382,13 +1521,11 @@ if (touchLookZone) {
 
 mobileInspectBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (hoveredArtMesh) {
-        openArtModal(hoveredArtMesh);
+    const targetArt = hoveredArtMesh || findNearestArtInRange(ART_PROXIMITY_RANGE, 0.9);
+    if (targetArt) {
+        openArtModal(targetArt);
     }
 });
-
-const interactionRaycaster = new THREE.Raycaster();
-const screenCenter = new THREE.Vector2(0, 0);
 
 let currentZoom = 1;
 let baseImgWidth = 0;
@@ -1416,6 +1553,7 @@ function applyImageZoom() {
 
 window.addEventListener('pointerdown', (e) => {
     if (appMode !== 'museum') return;
+    if (e.pointerType === 'touch') return; // Handled cleanly on touchend in touchLookZone
 
     const targetEl = e.target as HTMLElement;
     if (
@@ -1436,22 +1574,7 @@ window.addEventListener('pointerdown', (e) => {
         return;
     }
 
-    // Check either crosshair aim OR direct click position on a painting within 3.5 units
-    interactionRaycaster.setFromCamera(screenCenter, camera);
-    let intersects = interactionRaycaster.intersectObjects(interactableArt);
-
-    if (intersects.length === 0 || intersects[0].distance >= 3.5) {
-        const pointerNdc = new THREE.Vector2(
-            (e.clientX / window.innerWidth) * 2 - 1,
-            -(e.clientY / window.innerHeight) * 2 + 1
-        );
-        interactionRaycaster.setFromCamera(pointerNdc, camera);
-        intersects = interactionRaycaster.intersectObjects(interactableArt);
-    }
-
-    if (intersects.length > 0 && intersects[0].distance < 3.5) {
-        openArtModal(intersects[0].object);
-    }
+    tryInspectAtScreenPoint(e.clientX, e.clientY);
 });
 
 const imgContainer = document.getElementById('art-image-container');
@@ -1512,7 +1635,7 @@ if (imgContainer) {
     imgContainer.addEventListener('pointercancel', stopDragging);
 }
 
-// Responsive Gallery Movement & Turn Speeds
+// Calibrated Gallery Movement & Camera Turn Damping (Consistent Across All Wings)
 const playerMoveSpeedPerSec = 4.2;
 const playerTurnSpeedPerSec = 2.1;
 const moveDamping = 18.0;
@@ -1685,28 +1808,40 @@ function animate() {
     forwardVector.normalize();
     rightVector.crossVectors(forwardVector, camera.up).normalize();
 
-    // Update Hover Highlight & Floating "Click to Inspect" Prompt (every 3rd frame)
+    // Update Golden Frame Proximity Glow & Floating Inspect CTA (every 3rd frame)
     if (!isPopupOpen && interactableArt.length > 0) {
         if (frameCount % 3 === 0) {
             interactionRaycaster.setFromCamera(screenCenter, camera);
             const hits = interactionRaycaster.intersectObjects(interactableArt);
-            if (hits.length > 0 && hits[0].distance < 3.0) {
-                const hitMesh = hits[0].object as THREE.Mesh;
-                if (hoveredArtMesh !== hitMesh) {
+            let targetArt: THREE.Mesh | null =
+                hits.length > 0 && hits[0].distance <= ART_PROXIMITY_RANGE
+                    ? (hits[0].object as THREE.Mesh)
+                    : null;
+
+            if (!targetArt) {
+                targetArt = findNearestArtInRange(ART_PROXIMITY_RANGE, 0.93);
+            }
+
+            if (targetArt) {
+                if (hoveredArtMesh !== targetArt) {
                     clearHoveredArt();
-                    hoveredArtMesh = hitMesh;
-                    const frameMesh = hitMesh.userData.frameMesh as THREE.Mesh | undefined;
-                    if (frameMesh && frameMesh.material instanceof THREE.MeshStandardMaterial) {
-                        frameMesh.material.emissive.setHex(0xc5a46d);
-                        frameMesh.material.emissiveIntensity = 0.55;
-                    }
+                    hoveredArtMesh = targetArt;
+                }
+                const frameMesh = targetArt.userData.frameMesh as THREE.Mesh | undefined;
+                if (frameMesh && frameMesh.material instanceof THREE.MeshStandardMaterial) {
+                    frameMesh.material.emissive.setHex(0xdcb46e);
+                    frameMesh.material.emissiveIntensity =
+                        0.82 + Math.sin(now * 0.005) * 0.18;
                 }
                 if (hoverPromptEl) {
-                    hoverPromptEl.innerText = `Click to Inspect: "${hitMesh.userData.title}"`;
+                    hoverPromptEl.innerText = `Tap or Click to Inspect: "${targetArt.userData.title}"`;
                     hoverPromptEl.classList.remove('hidden');
                 }
                 crosshairEl?.classList.add('is-hovering');
-                mobileInspectBtn?.classList.remove('hidden');
+                if (mobileInspectBtn) {
+                    mobileInspectBtn.innerText = `Inspect "${targetArt.userData.title}"`;
+                    mobileInspectBtn.classList.remove('hidden');
+                }
             } else if (hoveredArtMesh) {
                 clearHoveredArt();
             }
@@ -1715,7 +1850,7 @@ function animate() {
         clearHoveredArt();
     }
 
-    // Responsive Walk & Rotation + Gentle Head-Bob
+    // Responsive Walk & Calibrated Turn Damping + Gentle Head-Bob
     const moveBlend = 1 - Math.exp(-moveDamping * delta);
     const turnBlend = 1 - Math.exp(-turnDamping * delta);
 
