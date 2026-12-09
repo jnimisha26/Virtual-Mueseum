@@ -400,9 +400,145 @@ export function buildReceptionScene(
     prevBtn?.addEventListener('click', onPrevClick);
     nextBtn?.addEventListener('click', onNextClick);
 
+    // Drag & Swipe Navigation on Coverflow Carousel Stage (Phone Touch + Desktop Pointer)
+    let activeDragPointerId: number | null = null;
+    let activeTouchId: number | null = null;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let dragDeltaX = 0;
+    let isHorizontalDrag = false;
+    let suppressCardClickUntil = 0;
+    const SWIPE_THRESHOLD_PX = 38;
+
+    const applyLiveCardDrag = (dx: number) => {
+        const centerCard = cards[activeCardIndex];
+        if (!centerCard) return;
+        const clampedOffset = Math.max(-54, Math.min(54, dx * 0.38));
+        centerCard.style.transition = 'none';
+        centerCard.style.transform = `translateX(${clampedOffset}px) scale(1)`;
+    };
+
+    const clearLiveCardDrag = () => {
+        cards.forEach((card) => {
+            card.style.transition = '';
+            card.style.transform = '';
+        });
+    };
+
+    const finishSwipeGesture = () => {
+        clearLiveCardDrag();
+        carouselPaused = false;
+
+        if (isHorizontalDrag) {
+            suppressCardClickUntil = Date.now() + 260;
+            if (dragDeltaX <= -SWIPE_THRESHOLD_PX) {
+                onNextClick();
+            } else if (dragDeltaX >= SWIPE_THRESHOLD_PX) {
+                onPrevClick();
+            } else {
+                startCarouselAutoRotate();
+            }
+        }
+
+        isHorizontalDrag = false;
+        dragDeltaX = 0;
+    };
+
+    const onStagePointerDown = (e: PointerEvent) => {
+        if (e.pointerType === 'touch') return; // Handled natively via touch events below for iOS/Android
+        if (e.button !== 0) return;
+        activeDragPointerId = e.pointerId;
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+        dragDeltaX = 0;
+        isHorizontalDrag = false;
+        carouselPaused = true;
+    };
+
+    const onStagePointerMove = (e: PointerEvent) => {
+        if (e.pointerId !== activeDragPointerId) return;
+        const dx = e.clientX - dragStartX;
+        const dy = e.clientY - dragStartY;
+        dragDeltaX = dx;
+
+        if (!isHorizontalDrag && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+            isHorizontalDrag = true;
+            coverflowStage?.setPointerCapture(e.pointerId);
+        }
+
+        if (isHorizontalDrag) {
+            applyLiveCardDrag(dx);
+        }
+    };
+
+    const onStagePointerUp = (e: PointerEvent) => {
+        if (e.pointerId !== activeDragPointerId) return;
+        activeDragPointerId = null;
+        if (coverflowStage?.hasPointerCapture(e.pointerId)) {
+            coverflowStage.releasePointerCapture(e.pointerId);
+        }
+        finishSwipeGesture();
+    };
+
+    const onStageTouchStart = (e: TouchEvent) => {
+        if (e.touches.length !== 1) return;
+        const touch = e.touches[0];
+        activeTouchId = touch.identifier;
+        dragStartX = touch.clientX;
+        dragStartY = touch.clientY;
+        dragDeltaX = 0;
+        isHorizontalDrag = false;
+        carouselPaused = true;
+    };
+
+    const onStageTouchMove = (e: TouchEvent) => {
+        if (activeTouchId === null) return;
+        const touch = Array.from(e.touches).find((t) => t.identifier === activeTouchId);
+        if (!touch) return;
+
+        const dx = touch.clientX - dragStartX;
+        const dy = touch.clientY - dragStartY;
+        dragDeltaX = dx;
+
+        if (!isHorizontalDrag && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+            isHorizontalDrag = true;
+        }
+
+        if (isHorizontalDrag) {
+            e.preventDefault();
+            applyLiveCardDrag(dx);
+        }
+    };
+
+    const onStageTouchEnd = (e: TouchEvent) => {
+        if (activeTouchId === null) return;
+        const ended = Array.from(e.changedTouches).some((t) => t.identifier === activeTouchId);
+        if (!ended) return;
+        activeTouchId = null;
+        finishSwipeGesture();
+    };
+
+    const onStageClickCapture = (e: MouseEvent) => {
+        if (Date.now() < suppressCardClickUntil) {
+            e.stopPropagation();
+            e.preventDefault();
+        }
+    };
+
+    coverflowStage?.addEventListener('pointerdown', onStagePointerDown);
+    coverflowStage?.addEventListener('pointermove', onStagePointerMove);
+    coverflowStage?.addEventListener('pointerup', onStagePointerUp);
+    coverflowStage?.addEventListener('pointercancel', onStagePointerUp);
+    coverflowStage?.addEventListener('touchstart', onStageTouchStart, { passive: true });
+    coverflowStage?.addEventListener('touchmove', onStageTouchMove, { passive: false });
+    coverflowStage?.addEventListener('touchend', onStageTouchEnd);
+    coverflowStage?.addEventListener('touchcancel', onStageTouchEnd);
+    coverflowStage?.addEventListener('click', onStageClickCapture, true);
+
     const cardClickHandlers: { el: HTMLElement; fn: (e: Event) => void }[] = [];
     cards.forEach((card, idx) => {
         const fn = (e: Event) => {
+            if (Date.now() < suppressCardClickUntil) return;
             if ((e.target as HTMLElement).closest('button')) return;
             if (idx !== activeCardIndex) {
                 activeCardIndex = idx;
@@ -526,6 +662,15 @@ export function buildReceptionScene(
         if (carouselTimer) clearInterval(carouselTimer);
         coverflowStage?.removeEventListener('mouseenter', onStageEnter);
         coverflowStage?.removeEventListener('mouseleave', onStageLeave);
+        coverflowStage?.removeEventListener('pointerdown', onStagePointerDown);
+        coverflowStage?.removeEventListener('pointermove', onStagePointerMove);
+        coverflowStage?.removeEventListener('pointerup', onStagePointerUp);
+        coverflowStage?.removeEventListener('pointercancel', onStagePointerUp);
+        coverflowStage?.removeEventListener('touchstart', onStageTouchStart);
+        coverflowStage?.removeEventListener('touchmove', onStageTouchMove);
+        coverflowStage?.removeEventListener('touchend', onStageTouchEnd);
+        coverflowStage?.removeEventListener('touchcancel', onStageTouchEnd);
+        coverflowStage?.removeEventListener('click', onStageClickCapture, true);
         enterBtn?.removeEventListener('click', onEnterClick);
         prevBtn?.removeEventListener('click', onPrevClick);
         nextBtn?.removeEventListener('click', onNextClick);

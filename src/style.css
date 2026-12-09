@@ -26,8 +26,7 @@ button,
 .nav-circle-btn,
 .hud-pill-btn,
 .mobile-inspect-btn,
-.close-art-btn,
-.coverflow-card {
+.close-art-btn {
   touch-action: manipulation;
 }
 
@@ -152,6 +151,12 @@ button,
   display: flex;
   align-items: center;
   justify-content: center;
+  touch-action: pan-y;
+  cursor: grab;
+}
+
+.coverflow-stage:active {
+  cursor: grabbing;
 }
 
 .coverflow-card {
@@ -165,6 +170,7 @@ button,
     0 28px 70px rgba(0, 0, 0, 0.68),
     0 0 0 1px rgba(197, 164, 109, 0.28);
   background: #24191e;
+  touch-action: pan-y;
   cursor: pointer;
   transition:
     transform 0.45s cubic-bezier(0.22, 1, 0.36, 1),
@@ -232,6 +238,8 @@ button,
   height: 100%;
   object-fit: cover;
   display: block;
+  pointer-events: none;
+  -webkit-user-drag: none;
   transition: opacity 0.45s ease, transform 4s ease;
 }
 
