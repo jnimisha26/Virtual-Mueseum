@@ -1041,28 +1041,41 @@ function buildMuseumLayout(layoutType: GalleryType) {
     camera.lookAt(entrance.x, 1.5, entrance.y - 1);
     targetPitch = camera.rotation.x;
 
-    // Spawn female.glb and male NPCs at opposite ends of the gallery
+    // Spawn 2 to 4 NPCs (female.glb and character_clean.glb) spread across the gallery
     const farCells = floorCells.filter(
         (c) => Math.hypot(c.x - entrance.x, c.y - entrance.y) > 2.5
     );
     const spawnPool = farCells.length > 0 ? farCells : floorCells;
 
     if (spawnPool.length > 0) {
+        const npcCount = 2 + Math.floor(Math.random() * 3); // Randomly 2, 3, or 4 NPCs
+        const usedSpawnSpots: { x: number; y: number }[] = [];
+
         const femaleLoc = spawnPool.reduce((farthest, cell) => {
             const d1 = Math.hypot(cell.x - entrance.x, cell.y - entrance.y);
             const d2 = Math.hypot(farthest.x - entrance.x, farthest.y - entrance.y);
             return d1 > d2 ? cell : farthest;
         }, spawnPool[0]);
 
-        const startOffsetFemale = Math.floor(allArtPositions.length / 2);
+        usedSpawnSpots.push(femaleLoc);
+        const startOffsetFemale = Math.floor(allArtPositions.length / npcCount);
         spawnNPC(femaleLoc.x, femaleLoc.y, 'female', startOffsetFemale);
 
-        const malePool = spawnPool.filter(
-            (c) => Math.hypot(c.x - femaleLoc.x, c.y - femaleLoc.y) > 4.0
-        );
-        const maleSource = malePool.length > 0 ? malePool : spawnPool;
-        const maleLoc = maleSource[Math.floor(Math.random() * maleSource.length)];
-        spawnNPC(maleLoc.x, maleLoc.y, 'male', -1);
+        for (let i = 1; i < npcCount; i++) {
+            const candidatePool = spawnPool.filter((c) =>
+                usedSpawnSpots.every((s) => Math.hypot(c.x - s.x, c.y - s.y) > 4.0)
+            );
+            const sourcePool = candidatePool.length > 0 ? candidatePool : spawnPool;
+            const loc = sourcePool[Math.floor(Math.random() * sourcePool.length)];
+            usedSpawnSpots.push(loc);
+
+            const gender: 'male' | 'female' = i % 2 === 1 ? 'male' : 'female';
+            const artOffset =
+                allArtPositions.length > 0
+                    ? Math.floor(((i + 1) * allArtPositions.length) / npcCount) - 1
+                    : -1;
+            spawnNPC(loc.x, loc.y, gender, artOffset);
+        }
     }
 }
 
